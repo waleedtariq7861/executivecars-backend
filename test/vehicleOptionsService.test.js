@@ -114,3 +114,145 @@ describe('the vehicle list comes from the model service', () => {
     assert.equal(unavailable.status, 503)
   })
 })
+
+// A copy of the shipped list as the model service sent it before variants existed (index version 1).
+const withoutVariants = () => {
+  const index = JSON.parse(JSON.stringify(require('./fixtures/vehicleOptions.json')))
+  index.version = 1
+  for (const make of index.makes) for (const model of make.models) for (const year of model.years) delete year.variants
+  return index
+}
+
+describe('variants from the model service', () => {
+  beforeEach(() => useModelService())
+
+  test('a year with a list returns its variants and coverageLevel "variants"', async () => {
+    const cultus = await loaded.service.vehicleOptions({ make: 'Suzuki', model: 'Cultus', year: 2021 })
+    assert.equal(cultus.coverageLevel, 'variants')
+    assert.deepEqual(cultus.variants.map(variant => variant.name), ['VXR', 'VXL', 'VXL AGS'])
+    assert.deepEqual(cultus.variants[0], {
+      name: 'VXR', engineCapacities: [998], transmissions: ['Manual'], fuelTypes: ['Petrol'], assemblyTypes: ['Local'], bodyType: 'Hatchback',
+    })
+    const corolla = await loaded.service.vehicleOptions({ make: 'Toyota', model: 'Corolla', year: 2022 })
+    assert.deepEqual(corolla.variants[0].engineCapacities, [1798, 1800])
+    assert.deepEqual(corolla.variants[1].fuelTypes, [])
+  })
+
+  test('a year without a list is "dataset" with no variants', async () => {
+    const cultus = await loaded.service.vehicleOptions({ make: 'Suzuki', model: 'Cultus', year: 2017 })
+    assert.equal(cultus.coverageLevel, 'dataset')
+    assert.deepEqual(cultus.variants, [])
+    assert.equal(cultus.supported, true)
+  })
+
+  test('years and models come only from the model service list', async () => {
+    const alto = await loaded.service.vehicleOptions({ make: 'Suzuki' })
+    assert.ok(!alto.models.includes('Alto'), 'no model from the retired hand-made catalogue')
+    const cultus = await loaded.service.vehicleOptions({ make: 'Suzuki', model: 'Cultus' })
+    assert.ok(Math.max(...cultus.years) <= 2022)
+    const wagon = await loaded.service.vehicleOptions({ make: 'Suzuki', model: 'Wagon R', year: 2022 })
+    assert.equal(wagon.coverageLevel, 'unsupported')
+  })
+
+  test('an old version 1 list without variants serves every car as "dataset"', async () => {
+    modelService.answerWith(withoutVariants())
+    const cultus = await loaded.service.vehicleOptions({ make: 'Suzuki', model: 'Cultus', year: 2021 })
+    assert.equal(cultus.coverageLevel, 'dataset')
+    assert.deepEqual(cultus.variants, [])
+  })
+})
+
+describe('valuation requests are checked against the variant list', () => {
+  beforeEach(() => useModelService())
+
+  const cultusVxr = {
+    make: 'Suzuki', model: 'Cultus', year: 2021, variant: 'VXR', mileage: 30000, engineCapacity: 998,
+    transmission: 'Manual', fuelType: 'Petrol', bodyType: 'Hatchback', assemblyType: 'Local',
+  }
+  // The fake model service has no /predict, so a request that passes validation ends as 503 (model unavailable);
+  // a 400 is a validation refusal and a 500 would be a crash.
+  const send = body => request(appWith(loaded)).post('/api/predict').send(body)
+
+  test('a listed variant with its own specifications passes validation', async () => {
+    const response = await send(cultusVxr)
+    assert.equal(response.status, 503, JSON.stringify(response.body))
+  })
+
+  test('no variant, and not "not listed", is refused with the exact message', async () => {
+    const response = await send({ ...cultusVxr, variant: '' })
+    assert.equal(response.status, 400)
+    assert.equal(response.body.errors.variant, 'Select your variant, or choose "My variant is not listed".')
+  })
+
+  test('a variant that is not in the list is refused', async () => {
+    const response = await send({ ...cultusVxr, variant: 'VXZ' })
+    assert.equal(response.status, 400)
+    assert.equal(response.body.errors.variant, 'This variant is not listed for the selected model year.')
+  })
+
+  test('the variant is matched without regard to case or spacing, and the list spelling is sent on', async () => {
+    const response = await send({ ...cultusVxr, variant: ' vxr ' })
+    assert.equal(response.status, 503, JSON.stringify(response.body))
+    const checked = await loaded.service.validateDatasetConfiguration({ ...cultusVxr, variant: 'vxr' })
+    assert.deepEqual(checked.errors, {})
+    assert.equal(checked.input.variant, 'VXR')
+  })
+
+  test('spaces inside a variant name do not stop it matching', async () => {
+    const checked = await loaded.service.validateDatasetConfiguration({ ...cultusVxr, variant: 'vxl  ags', transmission: 'Auto' })
+    assert.deepEqual(checked.errors, {})
+    assert.equal(checked.input.variant, 'VXL AGS')
+  })
+
+  test('without a list, whatever variant text a request carries is not sent to the model', async () => {
+    const checked = await loaded.service.validateDatasetConfiguration({ make: 'Suzuki', model: 'Cultus', year: 2017, variant: 'anything at all', mileage: 30000, engineCapacity: 1000, transmission: 'Manual' })
+    assert.deepEqual(checked.errors, {})
+    assert.equal(checked.input.variant, '')
+  })
+
+  test('"not listed" reaches the model with no variant and without the flag', async () => {
+    const checked = await loaded.service.validateDatasetConfiguration({ ...cultusVxr, variant: 'anything', variantNotListed: true, engineCapacity: 1000, assemblyType: '' })
+    assert.deepEqual(checked.errors, {})
+    assert.equal(checked.input.variant, '')
+    assert.ok(!('variantNotListed' in checked.input))
+  })
+
+  test('a specification the variant does not have is refused', async () => {
+    const engine = await send({ ...cultusVxr, engineCapacity: 1300 })
+    assert.equal(engine.status, 400)
+    assert.ok(engine.body.errors.engineCapacity)
+    const gearbox = await send({ ...cultusVxr, variant: 'VXL AGS', transmission: 'Manual' })
+    assert.equal(gearbox.status, 400)
+    assert.ok(gearbox.body.errors.transmission)
+    const blank = await send({ ...cultusVxr, fuelType: '' })
+    assert.equal(blank.status, 400)
+    assert.ok(blank.body.errors.fuelType)
+  })
+
+  test('a specification the variant leaves open is checked against the model year instead', async () => {
+    const corolla = { make: 'Toyota', model: 'Corolla', year: 2022, variant: 'Altis X Manual 1.6', mileage: 30000, engineCapacity: 1598, transmission: 'Manual', bodyType: 'Sedan' }
+    assert.equal((await send({ ...corolla, fuelType: 'Petrol' })).status, 503)
+    const wrongFuel = await send({ ...corolla, fuelType: 'Diesel' })
+    assert.equal(wrongFuel.status, 400)
+    assert.ok(wrongFuel.body.errors.fuelType)
+  })
+
+  test('"My variant is not listed" uses the model year checks', async () => {
+    const accepted = await send({ ...cultusVxr, variant: '', variantNotListed: true, engineCapacity: 1000, transmission: 'Auto', assemblyType: '' })
+    assert.equal(accepted.status, 503, JSON.stringify(accepted.body))
+    const refused = await send({ ...cultusVxr, variant: '', variantNotListed: true, engineCapacity: 1300 })
+    assert.equal(refused.status, 400)
+    assert.ok(refused.body.errors.engineCapacity)
+  })
+
+  test('without a list the variant text is not checked, the model year checks still are', async () => {
+    const cultus2017 = { make: 'Suzuki', model: 'Cultus', year: 2017, variant: 'anything', mileage: 30000, engineCapacity: 1000, transmission: 'Manual' }
+    assert.equal((await send(cultus2017)).status, 503)
+  })
+
+  test('the retired hand-made catalogue route is gone', async () => {
+    const { createApp } = require('../server/app')
+    const response = await request(createApp()).get('/api/vehicle-catalog')
+    assert.equal(response.status, 404)
+  })
+})

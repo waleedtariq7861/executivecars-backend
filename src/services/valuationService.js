@@ -13,6 +13,8 @@ const normalizeInput = payload => ({
   make: text(payload.make || payload.brand),
   model: text(payload.model),
   variant: text(payload.variant),
+  // The customer chose "My variant is not listed" for a model year that has a variant list.
+  variantNotListed: payload.variantNotListed === true,
   year: number(payload.year ?? payload.modelYear),
   mileage: number(payload.mileage ?? payload.km),
   engineCapacity: number(payload.engineCapacity ?? payload.engine),
