@@ -1,6 +1,5 @@
 const express = require('express')
 const { validateInput, predictPrice, modelOptions } = require('../services/valuationService')
-const { normalizeForMl, validateConfiguration } = require('../data/vehicleCatalog')
 const { validateDatasetConfiguration } = require('../services/vehicleOptionsService')
 const { isConfigured } = require('../services/modelServiceClient')
 
@@ -21,11 +20,9 @@ router.post('/', async (req, res, next) => {
     if (Object.keys(errors).length) {
       return res.status(400).json({ message: 'Please correct the invalid valuation fields.', errors })
     }
-    const configurationErrors = validateConfiguration(input)
-    if (Object.keys(configurationErrors).length) return res.status(400).json({ message: 'Please correct the vehicle configuration.', errors: configurationErrors })
-    const datasetErrors = await validateDatasetConfiguration(input)
-    if (Object.keys(datasetErrors).length) return res.status(400).json({ message: 'Please correct the vehicle configuration.', errors: datasetErrors })
-    const result = await predictPrice(normalizeForMl(input))
+    const configuration = await validateDatasetConfiguration(input)
+    if (Object.keys(configuration.errors).length) return res.status(400).json({ message: 'Please correct the vehicle configuration.', errors: configuration.errors })
+    const result = await predictPrice(configuration.input)
     return res.json(result)
   } catch (error) {
     if (error.status === 400) {

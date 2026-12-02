@@ -54,7 +54,6 @@ const createApp = ({ io } = {}) => {
   app.use('/api/payments', require('../src/routes/payments'))
   app.use('/api/predict-price', predictionLimiter, require('../src/routes/predict'))
   app.use('/api/predict', predictionLimiter, require('../src/routes/predict'))
-  app.use('/api/vehicle-catalog', require('../src/routes/vehicleCatalog'))
   app.use('/api/vehicle-options', require('../src/routes/vehicleOptions'))
   app.use('/api/chat', require('../src/routes/chat'))
   app.use('/api/documents', require('../src/routes/documents'))

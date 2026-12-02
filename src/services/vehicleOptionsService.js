@@ -1,5 +1,4 @@
 const axios = require('axios')
-const { catalog, findVehicle } = require('../data/vehicleCatalog')
 const { isConfigured, serviceBase, serviceHeaders } = require('./modelServiceClient')
 
 // The list of makes, models, years and specifications the model was trained on belongs to the model service.
@@ -34,61 +33,84 @@ const loadIndex = async () => {
   }
 }
 
-const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase()
-const catalogModelsFor = (make, model) => catalog.vehicles.filter(item => same(item.make, make) && (same(item.model, model) || item.datasetModels?.some(alias => same(alias, model))))
-
-const displayModel = (make, model) => catalog.vehicles.find(item => same(item.make, make) && item.datasetModels?.some(alias => same(alias, model)))?.model || model
+// Names match without regard to case or spacing ("vxl  ags" is "VXL AGS").
+const plain = value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase()
+const same = (a, b) => plain(a) === plain(b)
 const values = (items = []) => items.map(item => item.value)
 
+// A variant as the form uses it: the values each specification may take for this variant. One value is fixed,
+// several are the only choices, none means the model year's own choices apply.
+const variantFrom = variant => ({
+  name: variant.name,
+  engineCapacities: values(variant.engineCapacities),
+  transmissions: values(variant.transmissions),
+  fuelTypes: values(variant.fuelTypes),
+  assemblyTypes: values(variant.assemblyTypes),
+  bodyType: variant.bodyType || null,
+})
+
 const optionsFrom = (index, { make = '', model = '', year = '' } = {}) => {
-  const datasetMake = name => index.makes.find(item => same(item.make, name))
-  const dataset = datasetMake(make)?.models.find(item => same(item.model, model))
-  const catalogRecords = catalogModelsFor(make, model)
-  const canonicalModel = displayModel(make, model)
-  const selectedCatalog = findVehicle({ make, model: canonicalModel, year })
-  const selectedDatasetYear = dataset?.years.find(item => Number(item.year) === Number(year))
-  const catalogYears = catalogRecords.flatMap(item => item.years)
-  const datasetYears = dataset?.years.map(item => item.year) || []
-  const years = [...new Set([...catalogYears, ...datasetYears])].sort((a, b) => b - a)
-  const verifiedVariants = selectedCatalog?.variants || []
-  const source = selectedDatasetYear || { engines: [], transmissions: [], fuels: [], bodyTypes: [], assemblies: [] }
+  const datasetMake = index.makes.find(item => same(item.make, make))
+  const dataset = datasetMake?.models.find(item => same(item.model, model))
+  const selectedYear = dataset?.years.find(item => Number(item.year) === Number(year))
+  const variants = (selectedYear?.variants || []).map(variantFrom)
+  const source = selectedYear || { engines: [], transmissions: [], fuels: [], bodyTypes: [], assemblies: [] }
   return {
     version: index.version,
-    makes: [...new Set([...index.makes.map(item => item.make), ...catalog.vehicles.map(item => item.make)])].sort(),
-    models: !make ? [] : [...new Set([
-      ...(datasetMake(make)?.models.map(item => displayModel(make, item.model)) || []),
-      ...catalog.vehicles.filter(item => same(item.make, make)).map(item => item.model),
-    ])].sort(),
-    years,
-    variants: verifiedVariants,
+    makes: index.makes.map(item => item.make).sort(),
+    models: datasetMake ? datasetMake.models.map(item => item.model).sort() : [],
+    years: (dataset?.years.map(item => item.year) || []).sort((a, b) => b - a),
+    variants,
     engines: values(source.engines),
     transmissions: values(source.transmissions),
     fuels: values(source.fuels),
     bodyTypes: values(source.bodyTypes),
     assemblies: values(source.assemblies),
-    coverageLevel: verifiedVariants.length ? 'verified' : (dataset ? 'dataset' : (catalogRecords.length ? 'partial' : 'unsupported')),
-    supported: Boolean(dataset || catalogRecords.length),
+    coverageLevel: variants.length ? 'variants' : (dataset ? 'dataset' : 'unsupported'),
+    supported: Boolean(dataset),
     datasetModel: dataset?.model || null,
   }
 }
 
 const vehicleOptions = async (selection = {}) => optionsFrom(await loadIndex(), selection)
 
+const MISSING_VARIANT = 'Select your variant, or choose "My variant is not listed".'
+const UNLISTED_VARIANT = 'This variant is not listed for the selected model year.'
+
+// Checks a valuation request against the vehicle list. Where the model year has a variant list, the variant must be
+// one of them (or the customer says theirs is not listed), and every specification the variant fixes or limits must
+// match it; anything the variant leaves open is checked against the model year. Returns the errors and the input to
+// send to the model, with the variant in the list's own spelling (empty when no listed variant was chosen).
 const validateDatasetConfiguration = async input => {
   const options = optionsFrom(await loadIndex(), { make: input.make, model: input.model, year: input.year })
-  if (!options.supported) return { model: 'This make and model are not supported by the valuation dataset.' }
-  if (!options.years.includes(Number(input.year))) return { year: 'This model year is not supported by the valuation dataset.' }
-  if (options.coverageLevel === 'verified') return {}
-  const errors = {}
-  const verify = (field, valuesForField, value, label) => {
-    if (valuesForField.length && value && !valuesForField.some(option => same(option, value))) errors[field] = `${label} is not supported for this vehicle year.`
+  if (!options.supported) return { errors: { model: 'This make and model are not supported by the valuation dataset.' }, input }
+  if (!options.years.includes(Number(input.year))) return { errors: { year: 'This model year is not supported by the valuation dataset.' }, input }
+
+  let variant = null
+  if (options.variants.length && !input.variantNotListed) {
+    if (!input.variant) return { errors: { variant: MISSING_VARIANT }, input }
+    variant = options.variants.find(item => same(item.name, input.variant))
+    if (!variant) return { errors: { variant: UNLISTED_VARIANT }, input }
   }
-  if (options.engines.length && !options.engines.includes(Number(input.engineCapacity))) errors.engineCapacity = 'Engine capacity is not supported for this vehicle year.'
-  verify('transmission', options.transmissions, input.transmission, 'Transmission')
-  verify('fuelType', options.fuels, input.fuelType, 'Fuel type')
-  verify('bodyType', options.bodyTypes, input.bodyType, 'Body type')
-  verify('assemblyType', options.assemblies, input.assemblyType, 'Assembly type')
-  return errors
+
+  const errors = {}
+  const check = (field, label, value, variantValues, yearValues, matches) => {
+    if (variantValues.length) {
+      if (!variantValues.some(option => matches(option, value))) errors[field] = `${label} does not match the selected variant.`
+    } else if (yearValues.length && value && !yearValues.some(option => matches(option, value))) {
+      errors[field] = `${label} is not supported for this vehicle year.`
+    }
+  }
+  const sameNumber = (option, value) => Number(option) === Number(value)
+  check('engineCapacity', 'Engine capacity', input.engineCapacity, variant?.engineCapacities || [], options.engines, sameNumber)
+  check('transmission', 'Transmission', input.transmission, variant?.transmissions || [], options.transmissions, same)
+  check('fuelType', 'Fuel type', input.fuelType, variant?.fuelTypes || [], options.fuels, same)
+  check('bodyType', 'Body type', input.bodyType, variant?.bodyType ? [variant.bodyType] : [], options.bodyTypes, same)
+  check('assemblyType', 'Assembly type', input.assemblyType, variant?.assemblyTypes || [], options.assemblies, same)
+
+  // Only a listed variant reaches the model, in the list's spelling; free text never does.
+  const { variantNotListed: _notListed, ...modelInput } = input
+  return { errors, input: { ...modelInput, variant: variant ? variant.name : '' } }
 }
 
 module.exports = { vehicleOptions, validateDatasetConfiguration }
